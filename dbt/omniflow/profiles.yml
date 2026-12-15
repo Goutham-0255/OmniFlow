@@ -1,0 +1,12 @@
+omniflow:
+  target: dev
+  outputs:
+    dev:
+      type: postgres
+      host: "{{ env_var('POSTGRES_HOST', 'postgres') }}"
+      port: "{{ env_var('POSTGRES_PORT', '5432') | int }}"
+      user: "{{ env_var('POSTGRES_USER', 'omniflow') }}"
+      password: "{{ env_var('POSTGRES_PASSWORD', 'omniflow_pass') }}"
+      dbname: "{{ env_var('POSTGRES_DB', 'omniflow_dw') }}"
+      schema: analytics
+      threads: 2

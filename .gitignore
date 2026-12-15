@@ -1,0 +1,10 @@
+.env
+data_lake/
+raw_data/*.csv
+__pycache__/
+*.pyc
+dbt/omniflow/target/
+dbt/omniflow/dbt_packages/
+dbt/omniflow/logs/
+airflow/logs/
+.DS_Store

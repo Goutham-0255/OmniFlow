@@ -1,0 +1,358 @@
+services:
+  # ===========================================================================
+  # 1. Operational Source DB (MySQL 8.0)
+  # ===========================================================================
+  mysql:
+    image: mysql:8.0
+    container_name: omniflow-mysql
+    profiles: ["infra", "streaming", "batch", "orchestrate"]
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      MYSQL_ROOT_PASSWORD: ${MYSQL_ROOT_PASSWORD}
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+    command:
+      - --innodb-buffer-pool-size=192M
+      - --max-connections=50
+      - --performance-schema=OFF
+    ports:
+      - "${MYSQL_PORT:-3306}:3306"
+    volumes:
+      - mysql_data:/var/lib/mysql
+      - ./mysql/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD", "mysqladmin", "ping", "-h", "localhost", "-u", "${MYSQL_USER}", "-p${MYSQL_PASSWORD}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - omniflow-net
+
+  # ===========================================================================
+  # 2. Data Warehouse & Airflow Metadata DB (PostgreSQL 15)
+  # ===========================================================================
+  postgres:
+    image: postgres:15-alpine
+    container_name: omniflow-postgres
+    profiles: ["infra", "batch", "transform", "orchestrate", "bi"]
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB}
+    command:
+      - postgres
+      - -c
+      - shared_buffers=128MB
+      - -c
+      - work_mem=8MB
+      - -c
+      - max_connections=60
+    ports:
+      - "${POSTGRES_PORT:-5432}:5432"
+    volumes:
+      - postgres_data:/var/lib/postgresql/data
+      - ./postgres/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${POSTGRES_USER} -d ${POSTGRES_DB}"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - omniflow-net
+
+  # ===========================================================================
+  # 3. Streaming Broker (Apache Kafka in KRaft mode — no Zookeeper)
+  # ===========================================================================
+  kafka:
+    image: apache/kafka:3.8.0
+    container_name: omniflow-kafka
+    profiles: ["streaming"]
+    restart: unless-stopped
+    mem_limit: 640m
+    environment:
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_LISTENERS: PLAINTEXT://:9092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: PLAINTEXT://kafka:9092
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: CONTROLLER:PLAINTEXT,PLAINTEXT:PLAINTEXT
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_NUM_PARTITIONS: 3
+      KAFKA_HEAP_OPTS: "-Xmx384M -Xms256M"
+      CLUSTER_ID: "MkU3OEVBNTcwNTJENDM2Qk"
+    ports:
+      - "${KAFKA_PORT:-9092}:9092"
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-topics.sh --bootstrap-server localhost:9092 --list || exit 1"]
+      interval: 15s
+      timeout: 10s
+      retries: 10
+    networks:
+      - omniflow-net
+
+  # ===========================================================================
+  # 4. Analytical OLAP Store (ClickHouse)
+  # ===========================================================================
+  clickhouse:
+    image: clickhouse/clickhouse-server:24.8-alpine
+    container_name: omniflow-clickhouse
+    profiles: ["streaming", "bi"]
+    restart: unless-stopped
+    mem_limit: 1024m
+    environment:
+      CLICKHOUSE_DB: ${CLICKHOUSE_DB}
+      CLICKHOUSE_USER: ${CLICKHOUSE_USER}
+      CLICKHOUSE_PASSWORD: ${CLICKHOUSE_PASSWORD}
+      CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: 1
+    ports:
+      - "${CLICKHOUSE_HTTP_PORT:-8123}:8123"
+      - "${CLICKHOUSE_NATIVE_PORT:-9000}:9000"
+    volumes:
+      - clickhouse_data:/var/lib/clickhouse
+      - ./clickhouse/init.sql:/docker-entrypoint-initdb.d/init.sql:ro
+      - ./clickhouse/config/memory_limits.xml:/etc/clickhouse-server/config.d/memory_limits.xml:ro
+    healthcheck:
+      test: ["CMD-SHELL", "wget --no-verbose --tries=1 --spider http://localhost:8123/ping || exit 1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    networks:
+      - omniflow-net
+
+  # ===========================================================================
+  # 5. Python Data Generators (Batch Seeder + Streaming Producer)
+  # ===========================================================================
+  mysql-seeder:
+    build:
+      context: ./generator
+    container_name: omniflow-mysql-seeder
+    profiles: ["infra", "streaming", "batch"]
+    mem_limit: 384m
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      SYNTHETIC_CUSTOMERS: ${SYNTHETIC_CUSTOMERS:-10000}
+      SYNTHETIC_PRODUCTS: ${SYNTHETIC_PRODUCTS:-2000}
+      SYNTHETIC_ORDERS: ${SYNTHETIC_ORDERS:-50000}
+      ANOMALY_RATE: ${ANOMALY_RATE:-0.02}
+    volumes:
+      - ./raw_data:/app/raw_data:ro
+    command: ["python", "seed_mysql.py"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+    networks:
+      - omniflow-net
+
+  stream-producer:
+    build:
+      context: ./generator
+    container_name: omniflow-stream-producer
+    profiles: ["streaming"]
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      PYTHONUNBUFFERED: "1"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      KAFKA_BOOTSTRAP_SERVERS: kafka:9092
+      KAFKA_TOPIC_CLICKSTREAM: ${KAFKA_TOPIC_CLICKSTREAM:-user_clickstream}
+      STREAM_EVENTS_PER_SEC: ${STREAM_EVENTS_PER_SEC:-5}
+      STREAM_DUPLICATE_RATE: ${STREAM_DUPLICATE_RATE:-0.05}
+      STREAM_ORPHAN_RATE: ${STREAM_ORPHAN_RATE:-0.01}
+    command: ["python", "stream_producer.py"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      kafka:
+        condition: service_healthy
+    networks:
+      - omniflow-net
+
+  # ===========================================================================
+  # 6. Distributed Processing & Lakehouse (PySpark Local Mode -> Parquet)
+  # ===========================================================================
+  spark-etl:
+    build:
+      context: ./spark
+    container_name: omniflow-spark-etl
+    profiles: ["batch"]
+    mem_limit: 1280m
+    environment:
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      SPARK_DRIVER_MEMORY: 768m
+    volumes:
+      - ./data_lake:/app/data_lake
+      - ./spark/jobs:/app/jobs:ro
+    command: ["bash", "-c", "python jobs/medallion_etl.py && python jobs/load_to_postgres.py"]
+    depends_on:
+      mysql:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+    networks:
+      - omniflow-net
+
+  # ===========================================================================
+  # 7. Data Warehouse Modeling & Tests (dbt Core)
+  # ===========================================================================
+  dbt:
+    build:
+      context: ./dbt
+    container_name: omniflow-dbt
+    profiles: ["transform", "batch"]
+    mem_limit: 384m
+    environment:
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DBT_PROFILES_DIR: /app/omniflow
+    volumes:
+      - ./dbt/omniflow:/app/omniflow
+    working_dir: /app/omniflow
+    command: ["bash", "-c", "dbt snapshot && dbt run && dbt test"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - omniflow-net
+
+  # ===========================================================================
+  # 8. Workflow Orchestration (Apache Airflow — LocalExecutor)
+  # ===========================================================================
+  airflow-init:
+    build:
+      context: ./airflow
+    container_name: omniflow-airflow-init
+    profiles: ["orchestrate"]
+    mem_limit: 512m
+    environment: &airflow-env
+      AIRFLOW__CORE__EXECUTOR: LocalExecutor
+      AIRFLOW__DATABASE__SQL_ALCHEMY_CONN: postgresql+psycopg2://${POSTGRES_USER}:${POSTGRES_PASSWORD}@postgres:5432/airflow
+      AIRFLOW__CORE__LOAD_EXAMPLES: "false"
+      AIRFLOW__CORE__DAGS_ARE_PAUSED_AT_CREATION: "false"
+      AIRFLOW__WEBSERVER__WEB_SERVER_WORKER_TIMEOUT: "120"
+      AIRFLOW__SCHEDULER__PARSING_PROCESSES: "1"
+      MYSQL_HOST: mysql
+      MYSQL_PORT: 3306
+      MYSQL_DATABASE: ${MYSQL_DATABASE}
+      MYSQL_USER: ${MYSQL_USER}
+      MYSQL_PASSWORD: ${MYSQL_PASSWORD}
+      POSTGRES_HOST: postgres
+      POSTGRES_PORT: 5432
+      POSTGRES_DB: ${POSTGRES_DB}
+      POSTGRES_USER: ${POSTGRES_USER}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD}
+      DBT_PROFILES_DIR: /opt/airflow/dbt/omniflow
+      DBT_ALLOW_EXPERIMENTAL_ADAPTERS: "true"
+      DATA_LAKE_DIR: /opt/airflow/data_lake
+    command:
+      - bash
+      - -c
+      - |
+        airflow db migrate &&
+        airflow users create --username ${AIRFLOW_ADMIN_USER:-admin} --password ${AIRFLOW_ADMIN_PASSWORD:-admin} --firstname Admin --lastname User --role Admin --email admin@omniflow.local || true
+    depends_on:
+      postgres:
+        condition: service_healthy
+    networks:
+      - omniflow-net
+
+  airflow-webserver:
+    build:
+      context: ./airflow
+    container_name: omniflow-airflow-webserver
+    profiles: ["orchestrate"]
+    restart: unless-stopped
+    mem_limit: 768m
+    environment: *airflow-env
+    ports:
+      - "${AIRFLOW_PORT:-8080}:8080"
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./spark/jobs:/opt/airflow/spark/jobs:ro
+      - ./dbt/omniflow:/opt/airflow/dbt/omniflow
+      - ./data_lake:/opt/airflow/data_lake
+    command: ["airflow", "webserver"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - omniflow-net
+
+  airflow-scheduler:
+    build:
+      context: ./airflow
+    container_name: omniflow-airflow-scheduler
+    profiles: ["orchestrate"]
+    restart: unless-stopped
+    mem_limit: 1024m
+    environment: *airflow-env
+    volumes:
+      - ./airflow/dags:/opt/airflow/dags
+      - ./spark/jobs:/opt/airflow/spark/jobs:ro
+      - ./dbt/omniflow:/opt/airflow/dbt/omniflow
+      - ./data_lake:/opt/airflow/data_lake
+    command: ["airflow", "scheduler"]
+    depends_on:
+      airflow-init:
+        condition: service_completed_successfully
+    networks:
+      - omniflow-net
+
+  # ===========================================================================
+  # 9. BI & Visualization (Metabase Open Source)
+  # ===========================================================================
+  metabase:
+    image: metabase/metabase:latest
+    container_name: omniflow-metabase
+    profiles: ["bi"]
+    restart: unless-stopped
+    mem_limit: 1024m
+    environment:
+      JAVA_TOOL_OPTIONS: "-Xmx768m -Xms256m"
+      MB_DB_FILE: /metabase-data/metabase.db
+    ports:
+      - "${METABASE_PORT:-3000}:3000"
+    volumes:
+      - metabase_data:/metabase-data
+    networks:
+      - omniflow-net
+
+volumes:
+  mysql_data:
+  postgres_data:
+  kafka_data:
+  clickhouse_data:
+  metabase_data:
+
+networks:
+  omniflow-net:
+    driver: bridge

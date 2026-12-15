@@ -1,0 +1,4 @@
+pandas==2.2.3
+faker==30.8.2
+confluent-kafka==2.6.0
+mysql-connector-python==9.1.0

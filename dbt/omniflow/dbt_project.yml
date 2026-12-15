@@ -1,0 +1,19 @@
+name: "omniflow"
+version: "1.0.0"
+config-version: 2
+
+profile: "omniflow"
+
+model-paths: ["models"]
+snapshot-paths: ["snapshots"]
+test-paths: ["tests"]
+clean-targets: ["target", "dbt_packages"]
+
+models:
+  omniflow:
+    staging:
+      +materialized: view
+      +schema: staging
+    marts:
+      +materialized: table
+      +schema: analytics
